@@ -19,14 +19,14 @@ These scripts take the official 580.178.04 driver, rename its kernel modules to 
 | System | Kali rolling, kernel 7.2.15, GCC 16, systemd 262 |
 | Workload | llama.cpp (CUDA 12.9), 27B Q4 model |
 
-`llama-bench`, same card and model: 276 tok/s prompt and 11.2 tok/s generation on the host, against 270 and 11.4 in a VFIO VM with the stock driver.
+`llama-bench`, same card and model: 276 tok/s prompt and 11.4 tok/s generation on the host, against 270 and 11.4 in a VFIO VM with the stock driver.
 
 Nothing else has been tested: no other Pascal/Volta card, no multi-P40 setup, no suspend/resume, no Secure Boot (the modules are unsigned), no long-term stability data.
 
 ## Requirements
 
-- A working host driver for the other GPU, with `/dev/nvidia-uvm` present (`nvidia-modprobe -c 0 -u` creates it)
-- Kernel headers, gcc, make, curl, systemd, util-linux
+- A working host driver for the other GPU, and `nvidia-modprobe` installed
+- Kernel headers, gcc, make, curl, systemd 254 or later, util-linux
 - A P40 that is unbound or bound to `vfio-pci`, and **forced airflow**: the card is passive
 - CUDA 12.x builds of your programs: CUDA 13 dropped Pascal
 
@@ -43,7 +43,21 @@ sudo ./p40ctl unload       # give the card back (e.g. to vfio-pci)
 
 `run` executes the command as your user, not as root. Extra library directories go in `P40_LIBS`: `sudo P40_LIBS=/usr/local/cuda-12.9/lib64 ./p40ctl run ...`
 
-Nothing is installed or started at boot, so a reboot undoes everything. Run `./build.sh` again after each kernel update.
+Unless you use `install.sh`, nothing is installed or started at boot, so a reboot undoes everything. Run `./build.sh` again after each kernel update.
+
+### Load the P40 at boot (optional)
+
+```bash
+sudo ./install.sh          # then reboot
+p40                        # state, temperature, VRAM
+p40 nvidia-smi
+p40 /path/to/program       # run anything on the P40, no password
+sudo ./install.sh --uninstall
+```
+
+This copies the scripts and modules to the root-owned `/usr/local/lib/p40` and enables `p40.service`, which loads the driver and the thermal guard, not a workload. The passwordless sudo rule only covers `p40ctl run`, which drops to your user, and `p40ctl status`.
+
+If the machine dies while the driver is loading, the next boot skips it. You can also add `nop40` to the kernel command line. Suspend stays blocked as long as the driver is loaded. After a kernel update, run `./build.sh` and `sudo ./install.sh` again; until then the service fails and the P40 stays unused.
 
 ### Good to know
 

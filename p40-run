@@ -7,7 +7,7 @@ user=$1; shift
 uvm=$(awk '$2=="nvidia-p40-uvm"{print $1; exit}' /proc/devices)
 [ -n "$uvm" ] || { echo "nvidia-p40-uvm is not loaded" >&2; exit 1; }
 w=/run/p40-view; mkdir -p $w; mount -t tmpfs -o mode=755,dev tmpfs $w
-node() { mknod -m 666 "$w/$1" c "$2" "$3"; [ -e "/dev/$1" ] || { echo "/dev/$1 is missing: run nvidia-modprobe -c 0 -u" >&2; exit 1; }; mount --bind "$w/$1" "/dev/$1"; }
+node() { mknod -m 666 "$w/$1" c "$2" "$3"; [ -e "/dev/$1" ] || { echo "/dev/$1 is missing" >&2; exit 1; }; mount --bind "$w/$1" "/dev/$1"; }
 node nvidia0 196 0; node nvidiactl 196 255; node nvidia-uvm "$uvm" 0; node nvidia-uvm-tools "$uvm" 1
 # /proc/devices: hide the host stack, show the P40 stack under the names libcuda expects
 awk '$2 ~ /^nvidia/ && $2 !~ /p40/ {next}
@@ -23,4 +23,4 @@ mount --bind $w/devices /proc/devices
 [ -d /dev/nvidia-caps ] && mount -t tmpfs tmpfs /dev/nvidia-caps
 [ -d /run/nvidia-persistenced ] && mount -t tmpfs tmpfs /run/nvidia-persistenced
 [ -e /usr/bin/nvidia-modprobe ] && mount --bind /dev/null /usr/bin/nvidia-modprobe
-exec setpriv --reuid "$user" --regid "$(id -g "$user")" --init-groups -- "$@"
+exec setpriv --no-new-privs --reuid "$user" --regid "$(id -g "$user")" --init-groups -- "$@"

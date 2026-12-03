@@ -4,12 +4,13 @@
 #   load           bind the P40 to nvidia_p40 and start the thermal guard
 #   run CMD...     run CMD as your user; it sees the P40 as the only NVIDIA GPU
 #   status         show the state
+#   boot           load, unless a previous boot-time load crashed (used by p40.service)
 #   unload         stop the jobs, remove the modules, give the P40 back to its previous driver
-# Nothing is installed or enabled at boot: a reboot undoes everything.
+# Unless install.sh was used, nothing runs at boot and a reboot undoes everything.
 set -uo pipefail
-B=$(dirname "$(readlink -f "$0")"); KV=$(uname -r); U=${SUDO_USER:-}; PREV=/run/p40ctl.prev
+B=$(dirname "$(readlink -f "$0")"); KV=$(uname -r); U=${SUDO_USER:-}; PREV=/run/p40ctl.prev; LATCH=/var/lib/p40/loading
 say() { echo ":: $*"; }; die() { echo "ERROR: $*" >&2; exit 1; }
-case "${1:-}" in check|load|run|status|unload) ;; *) sed -n '2,8p' "$0"; exit 2;; esac
+case "${1:-}" in check|load|boot|run|status|unload) ;; *) sed -n '2,9p' "$0"; exit 2;; esac
 [ "$(id -u)" = 0 ] && [ -n "$U" ] && [ "$U" != root ] || die "run this with sudo from your own account"
 BDF=${P40_BDF:-}
 if [ -z "$BDF" ]; then
@@ -26,14 +27,30 @@ vfio_busy() { # is a VM using the card?
   local g; g=$(basename "$(readlink "$DEV/iommu_group")" 2>/dev/null)
   find /proc/[0-9]*/fd -lname "/dev/vfio/$g" -o -lname '/dev/vfio/devices/*' 2>/dev/null | grep -q .
 }
+nodes_ok() { local n; for n in nvidia0 nvidiactl nvidia-uvm nvidia-uvm-tools; do [ -e "/dev/$n" ] || return 1; done; }
+# Create the host driver's device files. -u creates only the UVM ones, hence two calls.
+host_nodes() {
+  nodes_ok && return 0
+  grep -q '^nvidia .* Live ' /proc/modules || return 1
+  nvidia-modprobe -c 0 -c 255; nvidia-modprobe -u -c 0 -c 1; nodes_ok
+}
 check() {
   local m; for m in nvidia_p40 nvidia-p40-uvm; do
     [ "$(modinfo -F vermagic "$B/modules/$KV/$m.ko" 2>/dev/null | cut -d' ' -f1)" = "$KV" ] || die "$m is not built for $KV: run ./build.sh"; done
   grep -q '^nvidia ' /proc/modules || die "the host nvidia driver is not loaded"
-  for m in nvidia0 nvidiactl nvidia-uvm nvidia-uvm-tools; do [ -e "/dev/$m" ] || die "/dev/$m is missing: run nvidia-modprobe -c 0 -u"; done
+  nodes_ok || die "host device files are missing: run nvidia-modprobe -c 0 -c 255; nvidia-modprobe -u -c 0 -c 1"
   case $(drv) in none) ;; vfio-pci) vfio_busy && die "a VM is using the P40: shut it down first";; *) die "the P40 is bound to $(drv)";; esac
   grep -qE '^ *196 ' /proc/devices && die "character major 196 is already in use"
   say "checks passed ($BDF, driver: $(drv), kernel $KV)"
+}
+boot() {
+  # The latch survives only if the machine dies during load: the next boot then skips the driver.
+  [ -e $LATCH ] && die "the last load at boot did not finish (crash?). Fix it, then: sudo rm $LATCH"
+  # At boot the host driver can take many seconds to initialize
+  local i; for i in $(seq 60); do host_nodes && break; [ "$i" = 1 ] && say "waiting for the host nvidia driver"; sleep 1; done
+  nodes_ok || die "the host nvidia driver was not ready after 60 s"
+  mkdir -p "$(dirname $LATCH)"; touch $LATCH; sync
+  local rc; ( load ); rc=$?; rm -f $LATCH; sync; return $rc
 }
 jobs_units() { systemctl list-units --plain --no-legend 'p40-job-*' | awk '{print $1}'; }
 rm_mod() {
@@ -52,7 +69,7 @@ unload() {
   echo > "$DEV/driver_override"; rm -f $PREV; say "P40 driver: $(drv)"
 }
 load() {
-  check; sync; drv > $PREV
+  host_nodes; check; sync; drv > $PREV
   echo nvidia_p40 > "$DEV/driver_override"
   [ "$(drv)" = none ] || echo "$BDF" > "$DEV/driver/unbind"
   modprobe drm
@@ -69,7 +86,7 @@ run() {
   [ $# -gt 0 ] || die "usage: p40ctl run CMD..."
   systemctl is-active -q p40-guard || die "the thermal guard is not running: run load first"
   local io=--pipe; [ -t 0 ] && [ -t 1 ] && io=--pty
-  systemd-run -q --collect --wait $io --same-dir --unit="p40-job-$$" -p BindsTo=p40-guard.service -p After=p40-guard.service -p TimeoutStopSec=10 \
+  systemd-run -q --collect --wait $io --same-dir --expand-environment=no --unit="p40-job-$$" --description="P40 job" -p BindsTo=p40-guard.service -p After=p40-guard.service -p TimeoutStopSec=10 \
     "$B/p40-run" "$U" env "HOME=$(getent passwd "$U" | cut -d: -f6)" "LD_LIBRARY_PATH=$B/userspace${P40_LIBS:+:$P40_LIBS}" "PATH=$B/userspace:/usr/local/bin:/usr/bin:/bin" "$@"
 }
 status() {
