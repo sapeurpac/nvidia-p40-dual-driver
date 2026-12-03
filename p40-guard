@@ -1,0 +1,10 @@
+#!/bin/bash
+# Thermal guard: exits at >= P40_MAX_TEMP (default 85 C) or when the temperature is unreadable 3 times in a row.
+# Jobs started by "p40ctl run" are bound to this unit and stop with it.
+max=${P40_MAX_TEMP:-85}; bad=0
+while :; do
+  t=$(timeout -k 2 10 nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null)
+  if [[ $t =~ ^[0-9]+$ ]]; then bad=0; [ "$t" -ge "$max" ] && { echo "CRITICAL ${t} C: stopping jobs"; exit 1; }
+  else bad=$((bad+1)); echo "temperature unreadable ($bad/3)"; [ $bad -ge 3 ] && exit 1; fi
+  sleep 2
+done

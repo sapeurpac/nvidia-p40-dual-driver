@@ -1,0 +1,79 @@
+#!/bin/bash
+# p40ctl: drive a Tesla P40 with the renamed 580 driver, next to the host's nvidia-open driver. Use with sudo.
+#   check          run the safety checks, change nothing
+#   load           bind the P40 to nvidia_p40 and start the thermal guard
+#   run CMD...     run CMD as your user; it sees the P40 as the only NVIDIA GPU
+#   status         show the state
+#   unload         stop the jobs, remove the modules, give the P40 back to its previous driver
+# Nothing is installed or enabled at boot: a reboot undoes everything.
+set -uo pipefail
+B=$(dirname "$(readlink -f "$0")"); KV=$(uname -r); U=${SUDO_USER:-}; PREV=/run/p40ctl.prev
+say() { echo ":: $*"; }; die() { echo "ERROR: $*" >&2; exit 1; }
+case "${1:-}" in check|load|run|status|unload) ;; *) sed -n '2,8p' "$0"; exit 2;; esac
+[ "$(id -u)" = 0 ] && [ -n "$U" ] && [ "$U" != root ] || die "run this with sudo from your own account"
+BDF=${P40_BDF:-}
+if [ -z "$BDF" ]; then
+  for d in /sys/bus/pci/devices/*; do
+    [ "$(cat "$d/vendor"):$(cat "$d/device")" = 0x10de:0x1b38 ] || continue
+    [ -z "$BDF" ] || die "several P40 found: only one is supported"
+    BDF=$(basename "$d"); done
+fi
+[ -n "$BDF" ] || die "no Tesla P40 (10de:1b38) found"
+DEV=/sys/bus/pci/devices/$BDF; LP=LD_LIBRARY_PATH=$B/userspace
+drv() { [ -e "$DEV/driver" ] && basename "$(readlink "$DEV/driver")" || echo none; }
+view() { "$B/p40-run" "$U" env "$LP" "$@"; }
+vfio_busy() { # is a VM using the card?
+  local g; g=$(basename "$(readlink "$DEV/iommu_group")" 2>/dev/null)
+  find /proc/[0-9]*/fd -lname "/dev/vfio/$g" -o -lname '/dev/vfio/devices/*' 2>/dev/null | grep -q .
+}
+check() {
+  local m; for m in nvidia_p40 nvidia-p40-uvm; do
+    [ "$(modinfo -F vermagic "$B/modules/$KV/$m.ko" 2>/dev/null | cut -d' ' -f1)" = "$KV" ] || die "$m is not built for $KV: run ./build.sh"; done
+  grep -q '^nvidia ' /proc/modules || die "the host nvidia driver is not loaded"
+  for m in nvidia0 nvidiactl nvidia-uvm nvidia-uvm-tools; do [ -e "/dev/$m" ] || die "/dev/$m is missing: run nvidia-modprobe -c 0 -u"; done
+  case $(drv) in none) ;; vfio-pci) vfio_busy && die "a VM is using the P40: shut it down first";; *) die "the P40 is bound to $(drv)";; esac
+  grep -qE '^ *196 ' /proc/devices && die "character major 196 is already in use"
+  say "checks passed ($BDF, driver: $(drv), kernel $KV)"
+}
+jobs_units() { systemctl list-units --plain --no-legend 'p40-job-*' | awk '{print $1}'; }
+rm_mod() {
+  grep -q "^$1 " /proc/modules || return 0
+  local i; for i in 1 2 3 4 5; do rmmod "$1" 2>/dev/null && return 0; sleep 1; done
+  rmmod "$1" || die "$1 is still in use: do NOT give the card to a VM"
+}
+unload() {
+  # one unit at a time: recent systemd refuses the whole list if a single unit does not exist
+  local u; for u in $(jobs_units) p40-guard.service; do
+    systemctl is-active -q "$u" || continue
+    systemctl stop "$u"; systemctl is-active -q "$u" && die "$u does not stop"; done
+  rm_mod nvidia_p40_uvm; rm_mod nvidia_p40
+  if [ "$(cat $PREV 2>/dev/null)" = vfio-pci ] && [ "$(drv)" = none ]; then
+    modprobe vfio-pci; echo vfio-pci > "$DEV/driver_override"; echo "$BDF" > /sys/bus/pci/drivers_probe; fi
+  echo > "$DEV/driver_override"; rm -f $PREV; say "P40 driver: $(drv)"
+}
+load() {
+  check; sync; drv > $PREV
+  echo nvidia_p40 > "$DEV/driver_override"
+  [ "$(drv)" = none ] || echo "$BDF" > "$DEV/driver/unbind"
+  modprobe drm
+  if ! { insmod "$B/modules/$KV/nvidia_p40.ko" NVreg_ModifyDeviceFiles=0 && insmod "$B/modules/$KV/nvidia-p40-uvm.ko" && [ "$(drv)" = nvidia_p40 ]; } \
+    || ! timeout 60 "$B/p40-run" root env "$LP" "$B/userspace/nvidia-smi" -pm 1 || ! view timeout 60 "$B/userspace/nvidia-smi"; then
+    dmesg | tail -20; say "failed, rolling back"; unload; exit 1; fi
+  # thermal guard; suspend is blocked while it runs
+  systemd-run -q --collect --unit=p40-guard systemd-inhibit --what=sleep --mode=block --who=p40ctl --why="nvidia_p40 is loaded" \
+    "$B/p40-run" "$U" env "$LP" "PATH=$B/userspace:/usr/bin:/bin" "P40_MAX_TEMP=${P40_MAX_TEMP:-85}" "$B/p40-guard"
+  sleep 4; systemctl is-active -q p40-guard || { say "thermal guard failed, rolling back"; unload; exit 1; }
+  say "P40 ready. Never start a VM that uses this card before: sudo $B/p40ctl unload"
+}
+run() {
+  [ $# -gt 0 ] || die "usage: p40ctl run CMD..."
+  systemctl is-active -q p40-guard || die "the thermal guard is not running: run load first"
+  local io=--pipe; [ -t 0 ] && [ -t 1 ] && io=--pty
+  systemd-run -q --collect --wait $io --same-dir --unit="p40-job-$$" -p BindsTo=p40-guard.service -p After=p40-guard.service -p TimeoutStopSec=10 \
+    "$B/p40-run" "$U" env "HOME=$(getent passwd "$U" | cut -d: -f6)" "LD_LIBRARY_PATH=$B/userspace${P40_LIBS:+:$P40_LIBS}" "PATH=$B/userspace:/usr/local/bin:/usr/bin:/bin" "$@"
+}
+status() {
+  echo "P40: $BDF, driver $(drv)"; echo "guard: $(systemctl is-active p40-guard)"; echo "jobs: $(jobs_units | xargs)"
+  [ "$(drv)" = nvidia_p40 ] && view timeout 20 "$B/userspace/nvidia-smi" --query-gpu=name,driver_version,temperature.gpu,power.draw,memory.used --format=csv,noheader
+}
+c=$1; shift; "$c" "$@"

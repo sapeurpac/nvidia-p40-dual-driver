@@ -1,0 +1,8 @@
+work/
+modules/
+userspace/
+*.ko
+*.o
+*.o_binary
+*.run
+*.log
